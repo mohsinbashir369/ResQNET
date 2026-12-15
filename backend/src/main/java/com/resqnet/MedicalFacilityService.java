@@ -21,7 +21,7 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 record MedicalFacilityDto(String id, String name, String kind, double latitude, double longitude,
-                          String operator, String openingHours, String source) {}
+                          String operator, String openingHours, String source, String address) {}
 
 @Service
 class MedicalFacilityService {
@@ -44,8 +44,8 @@ class MedicalFacilityService {
 
   List<MedicalFacilityDto> byBounds(String city, boolean refresh, double south, double west, double north, double east) {
     if (!ZoneSeeder.CENTERS.containsKey(city)) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown zone");
-    if (south < -90 || north > 90 || west < -180 || east > 180 || south >= north || west >= east
-        || (north - south) * (east - west) > 0.06) {
+    if (!Double.isFinite(south+west+north+east)||south < -90 || north > 90 || west < -180 || east > 180 || south >= north || west >= east
+        || (north - south) * (east - west) > 0.5) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid or overly large map bounds");
     }
     String key = String.format(Locale.ROOT, "resqnet:osm:viewport:%s:%.3f:%.3f:%.3f:%.3f", city, south, west, north, east);
@@ -55,7 +55,15 @@ class MedicalFacilityService {
   private List<MedicalFacilityDto> query(String city, boolean refresh, String area, String cacheKey) {
     String cached = redis.opsForValue().get(cacheKey);
     if (!refresh && cached != null) return deserialize(cached);
+    // Shared across clients and API replicas; explicit refresh cannot bypass the provider budget.
+    if(!Boolean.TRUE.equals(redis.opsForValue().setIfAbsent("resqnet:osm:request-budget",city,45,TimeUnit.SECONDS))){
+      String stale=redis.opsForValue().get(cacheKey+":stale");
+      if(cached!=null)return deserialize(cached);
+      if(stale!=null)return deserialize(stale);
+      throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS,"Facility lookup is cooling down; retry shortly");
+    }
 
+    try {
     String query = String.format(Locale.ROOT,
       "[out:json][timeout:15];(nwr(%s)[amenity~\"^(hospital|pharmacy)$\"];nwr(%s)[healthcare~\"^(hospital|pharmacy)$\"];nwr(%s)[shop=medical_supply];);out center tags;",
       area, area, area);
@@ -84,10 +92,12 @@ class MedicalFacilityService {
     System.err.println("OpenStreetMap facility lookup failed: " + (lastError == null ? "unknown upstream error" : lastError.getMessage()));
     throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
       "OpenStreetMap facility data is temporarily unavailable; retry shortly");
+    } finally { redis.expire("resqnet:osm:request-budget",Duration.ofSeconds(8)); }
   }
 
   private List<MedicalFacilityDto> parse(String response) throws Exception {
     JsonNode elements = json.readTree(response).path("elements");
+    if(!elements.isArray())throw new IllegalArgumentException("Facility provider returned no valid OSM elements array");
     List<MedicalFacilityDto> facilities = new ArrayList<>();
     for (JsonNode element : elements) {
       JsonNode tags = element.path("tags");
@@ -103,13 +113,19 @@ class MedicalFacilityService {
       String name = tags.path("name").asText("").trim();
       if (name.isBlank()) name = kind.equals("PHARMACY") ? "Unnamed pharmacy" : kind.equals("MEDICAL_STORE") ? "Unnamed medical store" : "Unnamed medical facility";
       facilities.add(new MedicalFacilityDto(id, name, kind, center.path("lat").asDouble(), center.path("lon").asDouble(),
-        tags.path("operator").asText(""), tags.path("opening_hours").asText(""), "OpenStreetMap"));
+        tags.path("operator").asText(""), tags.path("opening_hours").asText(""), "OpenStreetMap",
+        java.util.stream.Stream.of(tags.path("addr:housenumber").asText(""),tags.path("addr:street").asText(""),tags.path("addr:suburb").asText(""),tags.path("addr:city").asText(""),tags.path("addr:postcode").asText("")).filter(v->!v.isBlank()).collect(java.util.stream.Collectors.joining(", "))));
     }
     facilities.sort((a,b) -> {
       int kindOrder = Integer.compare(kindRank(a.kind()), kindRank(b.kind()));
       return kindOrder != 0 ? kindOrder : a.name().compareToIgnoreCase(b.name());
     });
-    return List.copyOf(facilities);
+    var unique=new java.util.LinkedHashMap<String,MedicalFacilityDto>();
+    for(var f:facilities){
+      boolean duplicate=unique.values().stream().anyMatch(other->other.kind().equals(f.kind())&&other.name().equalsIgnoreCase(f.name())&&!f.name().startsWith("Unnamed")&&Math.hypot(other.latitude()-f.latitude(),(other.longitude()-f.longitude())*Math.cos(Math.toRadians(f.latitude())))<0.0005);
+      if(!duplicate)unique.putIfAbsent(f.id(),f);
+    }
+    return List.copyOf(unique.values());
   }
 
   private int kindRank(String kind) { return kind.equals("HOSPITAL") ? 0 : kind.equals("PHARMACY") ? 1 : 2; }

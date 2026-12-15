@@ -3,4 +3,10 @@ dist/
 backend/target/
 .m2/
 .env
+.env.*
+!.env.example
 *.log
+
+artifacts/
+playwright-report/
+test-results/

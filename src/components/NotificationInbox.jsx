@@ -1,0 +1,6 @@
+import {X} from 'lucide-react'
+import {apiRequest} from '../services/api'
+export default function NotificationInbox({items,onClose,onRefresh,onIncident,notify}){
+ const read=async item=>{try{await apiRequest(`/api/notifications/${item.id}/read`,{method:'PATCH'});onRefresh();onIncident?.(item)}catch(error){notify(error.message)}}
+ return <section role="dialog" aria-label="Notification inbox" className="fixed right-4 top-20 z-[1800] w-[calc(100%-2rem)] max-w-sm rounded-xl border border-white/10 bg-[#101b2c] p-4 shadow-2xl"><div className="mb-3 flex justify-between"><h2 className="text-sm font-bold">Notification inbox</h2><button aria-label="Close notifications" onClick={onClose}><X size={16}/></button></div><div className="max-h-96 space-y-2 overflow-auto">{!items.length&&<p className="text-xs text-slate-500">No notifications for your assigned resources.</p>}{items.map(item=><button key={item.id} onClick={()=>read(item)} className="block w-full rounded-lg border border-white/[.07] p-3 text-left text-xs"><p className={item.read_at?'text-slate-500':'font-semibold text-blue-200'}>{item.message}</p><p className="mt-1 text-[10px] text-slate-500">{new Date(item.created_at).toLocaleString()} | {item.read_at?'Read':'Unread'}</p></button>)}</div></section>
+}

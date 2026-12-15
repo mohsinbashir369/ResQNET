@@ -1,53 +1,93 @@
 # RESQNET
 
-RESQNET is a React/Vite dispatcher interface backed by a Spring Boot API, PostgreSQL, Redis, and Kafka.
+Academic emergency coordination and ambulance road-routing prototype. The existing React dashboard, hospital portal, paramedic portal, dark glass styling, Leaflet map and technology stack are retained. Work in **D:\codex**; the unrelated D:\RESQNET_Final project is not used.
 
-## Run locally
+## Architecture
 
-1. Install Docker Desktop and Node.js 20 or later.
-2. For local demo use, the protected portal credentials are `admin` / `password` for both roles. Change these before exposing the app to any shared network.
-3. Put your CARTO Basemaps key in `.env` as `VITE_CARTO_API_KEY=...`; Vite reads it when the dev server starts. The `.env` file is git-ignored. CARTO requires this key on map tile requests, so browsers can see it; restrict the key to your site/referrer in CARTO's dashboard rather than treating it as a server secret.
-4. Start PostgreSQL, Redis, Kafka, and the API:
+```mermaid
+flowchart LR
+  R[React dispatcher / hospital / paramedic] -->|REST and bearer session| A[Spring Boot API]
+  A -->|transactions / row locks| P[(PostgreSQL + Flyway)]
+  A -->|sessions / short allocation locks| D[(Redis)]
+  P --> O[Committed event outbox worker]
+  O --> K[Kafka resqnet.events]
+  O -->|authorized personal STOMP queue| R
+  G[Registered vehicle GPS tracker] -->|hashed device credential| A
+  S[Academic movement simulator] --> A
+  A --> M[OSRM road graph / OpenStreetMap facilities]
+```
 
-   ```powershell
-   docker compose up --build -d
-   ```
+PostgreSQL is the authoritative record. A single Redis instance provides sessions and token-checked temporary locks; this is **not a multi-node Redlock deployment**. Database conditional updates and row locks prevent double vehicle and bed allocation. Kafka is a real broker; the committed-event worker produces to it and sends authorized WebSocket notifications. There is no Kafka consumer group in this application; consumer lag is shown as unmeasured.
 
-5. In another terminal, install the frontend dependencies and start Vite:
+## Start on Windows
 
-   ```powershell
-   npm install
-   npm run dev
-   ```
+Requirements: Docker Desktop running with Linux containers, Node.js compatible with the installed Vite release (Node 22.12+ or 24), npm. Java 17 and Maven are needed only for host-side backend development/tests; Docker builds the backend itself.
 
-6. Open the Vite URL (usually `http://localhost:5173`). Vite proxies `/api` to Spring Boot on host port 8081 (container port 8080).
+```powershell
+cd D:\codex
+# First setup only, if .env does not already exist:
+Copy-Item .env.example .env
+# Edit .env without replacing an existing database password.
+docker compose up --build -d
+npm ci
+npm run dev
+```
 
-The API seeds twelve hospitals and twelve ambulances in each of the eight supported zones on startup. Flyway creates the schema. Login accounts are seeded once from environment variables; changing an account password later requires updating the user record or resetting the local database volume.
+Open http://localhost:5173. API: http://localhost:8081. Health: http://localhost:8081/actuator/health. PostgreSQL runs inside Compose, Redis on 6379 and Kafka on 9092. Do not run a second Spring Boot instance when Compose already runs the API.
 
-## Services and API
+Existing PostgreSQL volume and records are retained by `docker compose up`. **Do not use `docker compose down -v`** on your project database. Flyway applies additive migrations automatically. Changing POSTGRES_PASSWORD does not reset an existing database user's password.
 
-- `GET /api/zones/{city}/bootstrap` returns zone hospitals and ambulances; it includes recent incidents only for authenticated sessions.
-- `POST /api/auth/login` returns an opaque bearer token stored in Redis with an eight-hour expiry. `POST /api/auth/logout` revokes it.
-- `POST /api/zones/{city}/incidents` chooses the nearest available unit and an ICU-capable hospital, persists the incident, locks dispatch briefly in Redis, and publishes an event to Kafka topic `resqnet.events`.
-- `PATCH /api/incidents/{uuid}/status` advances dispatch to transport or completion. Completing a transport releases the ambulance.
-- `PATCH /api/zones/{city}/hospitals/{code}/capacity` updates ICU capacity for hospital administrators.
-- `GET /api/routes` proxies driving directions, road geometry, turn steps, distance, and ETA from the configured OSRM server.
-- `POST /api/zones/{city}/ambulances/{unit}/location` accepts GPS updates from an authenticated paramedic device; the dispatcher polls current positions while a dispatch is active.
-- `POST /api/zones/{city}/demo/start` and `/demo/stop` (hospital administrator or paramedic session) start/stop server-side demo GPS for the selected zone. The simulator only moves units without a fresh live tracker fix, follows OSRM road geometry, and completes scene and hospital legs as dispatch status advances.
-- `GET /api/zones/{city}/demo` reports whether the demo GPS scheduler is enabled for that zone.
-- `GET /ws` is the authenticated STOMP WebSocket endpoint. Connect with the bearer session token in the STOMP `authorization` header, then subscribe to `/topic/zones/{city}/ambulances` for `AMBULANCE_LOCATION` updates. Updates are also published to Kafka topic `resqnet.events`.
-- `GET /api/telemetry` returns recent event records from Redis; events are also published to Kafka.
-- `GET /actuator/health` reports API health.
+Previously open incidents remain open until an authorized operator confirms the workflow or cancels an unused assignment. The upgrade does not invent past patient transfers or silently complete old cases.
 
-Local compose accounts when no `.env` overrides are supplied (choose the matching portal role in the sign-in dialog):
+```powershell
+docker compose ps
+docker compose logs --tail=100 api
+```
 
-- Hospital Administrator: `admin` / `password`
-- Paramedic: `admin` / `password`
+For host Java development, supply the database/Redis/Kafka environment variables and a reachable PostgreSQL port, then run `mvn -f backend/pom.xml spring-boot:run`. The Compose database is not published to the host by default. Maven from D:\codex without `-f backend/pom.xml` has no POM.
 
-These shared demo credentials are intentionally simple and must only be used locally. Set unique credentials in `.env` before any shared or deployed use. PostgreSQL stays private on the Compose network; Redis and Kafka host ports are bound to loopback. Configure TLS, managed secrets, backups, and restricted origins before deployment.
+## Local role accounts
 
-## Scope and operational limits
+These accounts are enabled only when `RESQNET_LOCAL_DEMO=true`. Local demo password: `password`.
 
-The API persistence, role checks, session tokens, Redis dispatch lock, Kafka event publishing, OSRM road geometry, and paramedic-device GPS endpoint are service integrations. A paramedic must open the field portal on the ambulance phone, choose its unit, grant location permission, and keep GPS sharing active for the dispatcher to receive a real device position. Until then the map animates an explicitly labelled estimate along the road route. OSRM route duration is an estimate from the road graph and does not include live traffic. The default public OSRM demo server is intended for reasonable non-commercial use; configure a self-hosted or contracted routing service for sustained or operational use. The project is not connected to emergency call systems or hospital information systems and is not suitable for real emergency dispatch without those integrations and operational validation.
+| Portal role | User ID | Scope |
+|---|---|---|
+| Dispatcher | dispatcher | Dispatch operations |
+| Hospital Administrator | hospital-bengaluru-h-01 | Bengaluru H-01 only |
+| Paramedic | medic-bengaluru-101 | Bengaluru unit 101 only |
+| System Administrator | system-admin | Provisioning and administration |
 
-Demo GPS is generated by the backend and tagged `DEMO`; it is not a real ambulance feed. Real tracker updates are tagged `LIVE` and take precedence over the simulator. After updating the code, rebuild the API with `docker compose up --build -d api` (or rebuild the full stack with the command above). Local Docker Compose enables demo GPS at startup with RESQNET_DEMO_AUTO_START=true. Set it to false in .env for a deployment using real vehicle trackers only. The public map refreshes fleet data every three seconds; signed-in clients also receive WebSocket updates. Operators can start and stop demo GPS from the map controls. Demo startup never replaces a unit registered as LIVE, even when its tracker is temporarily offline.
+Every seeded hospital and vehicle receives its own local account using the same naming pattern. Use the hospital code and unit number actually selected by dispatch. Existing `admin` accounts are preserved and locally bound to H-01 or unit 101; they do not control every resource. Existing passwords are never overwritten during startup.
+
+For non-local configuration, disable local demo, set distinct strong credentials for all four initial roles, use HTTPS and narrowly configured origins, and provision hospital/crew bindings with the system administrator API. New non-demo accounts require passwords of at least 12 characters. Existing default-password accounts cannot sign in when local demo is disabled. This is a prototype authentication system with revocable Redis bearer sessions, not an external identity provider.
+
+When moving an existing demo database to non-local configuration, use new bootstrap usernames with strong passwords, or provision strong accounts before disabling demo mode. Changing an environment password does not rotate an existing account's saved password.
+
+## Configuration
+
+See [.env.example](.env.example). Never commit `.env`, database dumps, or tracker tokens. `VITE_CARTO_API_KEY` is a **browser-visible tile key**, even when stored in .env; constrain its provider permissions/referrers. Server credentials must never use a VITE_ prefix. OSRM provides road estimates, not verified live traffic. `RESQNET_BACKEND_URL` overrides the Vite proxy for isolated testing and defaults to http://127.0.0.1:8081.
+
+## Implemented workflow
+
+Intake is saved before assignment. Dispatcher confirms a recommendation; allocation reserves an available, fresh-GPS vehicle and an eligible ICU/general bed in one transaction. Operators can request a specialist and advanced-support vehicle. Ranking uses OSRM seconds consistently, or explicitly labelled distance fallback when routing fails. Crew and hospital must confirm their actions; simulated movement never invents patient pickup, admission, handover or discharge.
+
+See [API reference](docs/API.md), [three-session demonstration](docs/DEMONSTRATION.md), [implementation record](docs/IMPLEMENTATION.md), and [actual validation results](docs/VALIDATION.md).
+
+## Tests
+
+```powershell
+npm run lint
+npm run test:unit
+npm run build
+mvn -f backend/pom.xml verify
+```
+
+Integration tests use a **separate disposable test database**, API port 8082, Redis DB 15, and a test-only routing server on 18090. Never point them at the application database. `tests/backend.integration.mjs` and `tests/browser.integration.mjs` intentionally reset only the database named in ignored `artifacts/test-database.txt`, and refuse names outside `resqnet_upgrade_<digits>`. Setup and invocation are documented in [validation](docs/VALIDATION.md).
+
+## Limits and data sources
+
+- Seeded hospital names reference real facilities; seeded coordinates, availability, specialist flags and ambulance fleet positions are **academic simulation data**, not verified operational feeds. Live OpenStreetMap facility locations are a separate directory with no asserted bed availability.
+- Real ambulance movement requires the ambulance's registered GPS device sending updates. Dispatcher browser GPS fills an incident location only. Demo movement does not overwrite LIVE positions.
+- No integration with emergency telephone numbers, ambulance operators, hospital information systems, certified clinical triage, or guaranteed traffic feeds is claimed.
+- Public routing/facility services can be slow or unavailable. Missing road geometry is reported; the map does not replace it with a flying straight route.
+- This is an academic decision-support prototype and has not been validated for live medical emergency deployment.

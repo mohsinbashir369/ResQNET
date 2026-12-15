@@ -3,6 +3,7 @@ server:
   forward-headers-strategy: framework
 spring:
   application.name: resqnet-api
+  task.scheduling.pool.size: 4
   datasource:
     url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/resqnet}
     username: ${SPRING_DATASOURCE_USERNAME:resqnet}
@@ -31,8 +32,10 @@ resqnet:
     base-url: ${RESQNET_ROUTING_BASE_URL:https://router.project-osrm.org}
   demo:
     auto-start: ${RESQNET_DEMO_AUTO_START:false}
-    tick-ms: ${RESQNET_DEMO_TICK_MS:2000}
+    tick-ms: ${RESQNET_DEMO_TICK_MS:1000}
+    speed-meters-per-second: ${RESQNET_DEMO_SPEED_METERS_PER_SECOND:35}
   auth:
+    local-demo: ${RESQNET_LOCAL_DEMO:false}
     token-ttl: PT8H
     hospital-admin-username: ${RESQNET_HOSPITAL_ADMIN_USERNAME:admin}
     hospital-admin-password: ${RESQNET_HOSPITAL_ADMIN_PASSWORD:password}
