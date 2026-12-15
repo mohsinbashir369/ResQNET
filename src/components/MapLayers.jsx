@@ -4,13 +4,13 @@ import L from 'leaflet'
 
 import {ambulanceIcon, hospitalIcon, pharmacyIcon} from './markers'
 import {isGpsFresh, roadSectionBetween} from '../utils/geo'
-export function FleetMapLayer({units,sessions,hospitals,gpsLabel,roadRoutes}) {
+export function FleetMapLayer({units,sessions,hospitals,gpsLabel,roadRoutes,onSelect}) {
   const [,redraw]=useState(0)
   const map=useMapEvents({zoomend:()=>redraw(value=>value+1),moveend:()=>redraw(value=>value+1)})
   const groups=new Map()
   for(const unit of units){
     const point=map.latLngToContainerPoint(unit.position)
-    const assigned=sessions.some(session=>session.ambulanceId===unit.id)
+    const assigned=sessions.some(session=>String(session.ambulanceId)===String(unit.id))
     const key=assigned||map.getZoom()>=16?`unit-${unit.id}`:`${Math.floor(point.x/70)}:${Math.floor(point.y/70)}`
     if(!groups.has(key))groups.set(key,[])
     groups.get(key).push(unit)
@@ -22,10 +22,10 @@ export function FleetMapLayer({units,sessions,hospitals,gpsLabel,roadRoutes}) {
       return <Marker key={key} position={position} icon={icon} eventHandlers={{click:()=>map.fitBounds(L.latLngBounds(group.map(unit=>unit.position)),{padding:[50,50],maxZoom:17})}}><Tooltip>{group.length} ambulances - click to expand</Tooltip></Marker>
     }
     const unit=group[0]
-    return <MovingAmbulance key={key} unit={unit} geometry={(()=>{const s=sessions.find(s=>s.ambulanceId===unit.id);return s&&roadRoutes[s.serverId]?.[s.phase==='scene'?'outbound':'hospital']?.coordinates})()} icon={ambulanceIcon} zIndexOffset={500} opacity={isGpsFresh(unit)?1:.7}>
+    return <MovingAmbulance key={key} unit={unit} eventHandlers={{click:()=>{const session=sessions.find(item=>String(item.ambulanceId)===String(unit.id));if(session)onSelect?.(session.serverId)}}} geometry={(()=>{const s=sessions.find(s=>String(s.ambulanceId)===String(unit.id));return s&&roadRoutes[s.serverId]?.[s.phase==='scene'?'outbound':'hospital']?.coordinates})()} icon={ambulanceIcon} zIndexOffset={sessions.some(s=>String(s.ambulanceId)===String(unit.id))?1400:500} title={unit.name} opacity={isGpsFresh(unit)?1:.7}>
       <Tooltip permanent direction="bottom" offset={[0,8]} className="ambulance-unit-label">{unit.id}</Tooltip>
       <Popup><strong>{unit.name}</strong><br/>{gpsLabel(unit)} - {unit.status} - {unit.battery}% battery
-        {sessions.filter(session=>session.ambulanceId===unit.id).map(session=><div key={session.serverId}>Destination: {session.phase==='scene'?'Incident scene':hospitals.find(h=>h.id===session.hospitalId)?.name}</div>)}
+        {sessions.filter(session=>String(session.ambulanceId)===String(unit.id)).map(session=><div key={session.serverId}>Destination: {session.phase==='scene'?'Incident scene':hospitals.find(h=>h.id===session.hospitalId)?.name}</div>)}
       </Popup>
     </MovingAmbulance>
   })
@@ -54,7 +54,13 @@ export function FacilityMapLayer({facilities}) {
 }
 export function MapFocus({selection}) {
  const map=useMapEvents({})
- useEffect(()=>{if(selection?.points?.length)map.fitBounds(L.latLngBounds(selection.points),{padding:[65,65],maxZoom:16})},[map,selection])
+ useEffect(()=>{
+  const points=selection?.points?.filter(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite))
+  if(!points?.length)return
+  map.getContainer().scrollIntoView({behavior:'smooth',block:'center'})
+  const frame=window.requestAnimationFrame(()=>{map.invalidateSize({pan:false});map.fitBounds(L.latLngBounds(points),{padding:[50,50],maxZoom:16,animate:false})})
+  return()=>window.cancelAnimationFrame(frame)
+ },[map,selection])
  return null
 }
 

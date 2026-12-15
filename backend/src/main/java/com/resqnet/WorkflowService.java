@@ -13,10 +13,10 @@ class WorkflowService {
  WorkflowService(JdbcTemplate db,ResourceAccess access,RoadRoutingService routing){this.db=db;this.access=access;this.routing=routing;}
  void initialize(UUID id,String city,int unit,String hospital){
   db.update("update incident set status='ASSIGNED' where id=?",id);
-  db.update("insert into hospital_reservation(incident_id,city,hospital_code,status) values(?,?,?,'PENDING')",id,city,hospital);
-  db.update("update hospital_reservation set bed_type=(select case when requires_icu then 'ICU' else 'GENERAL' end from incident where id=?) where incident_id=? and status='PENDING'",id,id);
+  db.update("insert into hospital_reservation(incident_id,city,hospital_code,status) values(?,?,?,'ACCEPTED')",id,city,hospital);
+  db.update("update hospital_reservation set bed_type=(select case when requires_icu then 'ICU' else 'GENERAL' end from incident where id=?) where incident_id=? and status='ACCEPTED'",id,id);
   record(id,null,"REPORTED","Emergency intake received");
-  record(id,"REPORTED","ASSIGNED","Ambulance and bed reserved; awaiting crew and hospital confirmation");
+  record(id,"REPORTED","ASSIGNED","Ambulance allocated; eligible hospital capacity reserved and automatically confirmed");
  }
  void record(UUID id,String from,String to,String reason){
   db.update("insert into incident_history(incident_id,from_status,to_status,actor,reason) values(?,?,?,?,?)",id,from,to,access.actor(),reason);
@@ -45,8 +45,25 @@ class WorkflowService {
  /** Scheduler-only entry point. The locked vehicle must still be a DEMO unit. */
  @Transactional
  public void demoTransition(UUID id,String next){
-  if(!Set.of("EN_ROUTE","ARRIVED_AT_SCENE","ARRIVED_AT_HOSPITAL").contains(next))throw new IllegalArgumentException("Not an automatic demo transition");
+  if(!Set.of("ACCEPTED","EN_ROUTE","ARRIVED_AT_SCENE","ARRIVED_AT_HOSPITAL").contains(next))throw new IllegalArgumentException("Not an automatic demo transition");
   transitionValidated(id,next,"Demo road simulation reached workflow checkpoint",true);
+ }
+ @org.springframework.beans.factory.annotation.Value("${resqnet.auth.local-demo:false}") private boolean localDemo;
+ /** Explicit operator confirmation, restricted to the local academic simulator. */
+ @Transactional
+ public void confirmDemo(UUID id,String action){
+  access.dispatch();
+  if(!localDemo)throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Demo controls are disabled");
+  String state=db.queryForObject("select status from incident where id=? for update",String.class,id);
+  String next=switch(action){
+   case "START" -> "ACCEPTED";
+   case "PICKUP" -> "TRANSPORTING";
+   case "COMPLETE" -> "HANDOVER_COMPLETED";
+   default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Unknown demo confirmation");
+  };
+  if(action.equals("COMPLETE")&&state.equals("HANDOVER_COMPLETED"))next="COMPLETED";
+  transitionValidated(id,next,"Operator explicitly confirmed DEMO "+action,true);
+  if(next.equals("HANDOVER_COMPLETED"))transitionValidated(id,"COMPLETED","Operator confirmed DEMO handover and completion",true);
  }
  private void transitionValidated(UUID id,String next,String reason,boolean simulation){
   var rows=db.queryForList("select * from incident where id=? for update",id);
@@ -60,6 +77,7 @@ class WorkflowService {
   else if(next.equals("CANCELLED"))access.dispatch();
   else if(next.equals("HANDOVER_COMPLETED"))access.hospital(city,hospital);
   else access.unit(city,unit);
+  if(next.equals("TRANSPORTING"))confirmReservedCapacity(id);
   if(next.equals("TRANSPORTING")&&db.queryForObject("select count(*) from hospital_reservation where incident_id=? and status='ACCEPTED'",Integer.class,id)!=1)
    throw new ResponseStatusException(HttpStatus.CONFLICT,"Receiving hospital must accept before transport starts");
   if(next.equals("ARRIVED_AT_HOSPITAL")){
@@ -74,6 +92,17 @@ class WorkflowService {
   if(next.equals("COMPLETED")||next.equals("CANCELLED")||next.equals("REJECTED"))db.update("update ambulance set status=case when gps_source='DEMO' then 'RETURNING' else 'AVAILABLE' end,updated_at=now() where city=? and unit_number=?",city,unit);
   record(id,from,next,reason);
  }
+ // The allocation engine already atomically reserved an eligible bed. No second manual approval is required.
+ private void confirmReservedCapacity(UUID id){
+  var row=db.queryForMap("select i.city,i.hospital_code,i.requires_icu,i.required_specialty from incident i where i.id=?",id);
+  var hospital=db.queryForMap("select * from hospital where city=? and code=? for update",row.get("city"),row.get("hospital_code"));
+  String specialty=Objects.toString(row.get("required_specialty"),"general");
+  boolean ready=Boolean.TRUE.equals(hospital.get("accepting")) && (specialty.equals("general")||Boolean.TRUE.equals(hospital.get(specialty)));
+  String reserved=Boolean.TRUE.equals(row.get("requires_icu"))?"reserved_icu":"general_reserved";
+  if(!ready||((Number)hospital.get(reserved)).intValue()<1)throw new ResponseStatusException(HttpStatus.CONFLICT,"Receiving hospital resources changed; reassign to an eligible hospital before transport");
+  if(db.update("update hospital_reservation set status='ACCEPTED',updated_at=now() where incident_id=? and status='PENDING'",id)==1)
+   record(id,null,"HOSPITAL_ACCEPTED","Existing reserved capacity automatically confirmed before transport");
+ }
  void release(UUID id,String city,String hospital){
   int changed=db.update("update hospital_reservation set status='RELEASED',updated_at=now() where incident_id=? and status in ('PENDING','ACCEPTED')",id);
   if(changed==1)moveCapacity(id,city,hospital,"release");
@@ -85,6 +114,7 @@ class WorkflowService {
   var row=rows.get(0);String city=row.get("city").toString(),hospital=row.get("hospital_code").toString();
   access.hospital(city,hospital);
   if(accept){
+   if(db.queryForObject("select count(*) from hospital_reservation where incident_id=? and status='ACCEPTED'",Integer.class,id)==1)return;
    if(db.update("update hospital_reservation set status='ACCEPTED',updated_at=now() where incident_id=? and status='PENDING'",id)!=1)throw new ResponseStatusException(HttpStatus.CONFLICT,"No pending hospital reservation");
    record(id,row.get("status").toString(),"HOSPITAL_ACCEPTED",reason);
   }else{
@@ -125,10 +155,35 @@ class WorkflowService {
   int selected=0;if(times.size()==candidates.size()&&times.stream().anyMatch(Double::isFinite)){double best=Double.POSITIVE_INFINITY;for(int i=0;i<times.size();i++)if(times.get(i)<best){best=times.get(i);selected=i;}}
   String hospital=candidates.get(selected).get("code").toString();
   db.update("update hospital set "+available+"="+available+"-1,"+reserved+"="+reserved+"+1 where city=? and code=?",city,hospital);
-  db.update("insert into hospital_reservation(incident_id,city,hospital_code,status) values(?,?,?,'PENDING')",id,city,hospital);
-  db.update("update hospital_reservation set bed_type=? where incident_id=? and status='PENDING'",icu(id)?"ICU":"GENERAL",id);
+  db.update("insert into hospital_reservation(incident_id,city,hospital_code,status) values(?,?,?,'ACCEPTED')",id,city,hospital);
+  db.update("update hospital_reservation set bed_type=? where incident_id=? and status='ACCEPTED'",icu(id)?"ICU":"GENERAL",id);
   db.update("update incident set hospital_code=?,status=?,updated_at=now() where id=?",hospital,resume,id);
-  record(id,row.get("status").toString(),resume,"Alternative receiving hospital selected; awaiting hospital acceptance");
+  record(id,row.get("status").toString(),resume,"Alternative eligible receiving hospital selected; reserved capacity automatically confirmed");
+ }
+ /** Explicit non-clinical reset: retained audit/history, balanced resources, DEMO units only. */
+ @Transactional
+ public Map<String,Object> clearDemo(String city){
+  access.dispatch();
+  if(!localDemo)throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Demo reset is disabled");
+  if(!ZoneSeeder.CENTERS.containsKey(city))throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Unknown zone");
+  // Match allocation lock order: pending report, then incident/vehicle, then hospital.
+  var reports=db.queryForList("select id from incident_report where city=? and incident_id is null and cancelled_at is null order by id for update",city);
+  var cases=db.queryForList("select i.id,i.status,i.ambulance_unit,i.hospital_code from incident i join ambulance a on a.city=i.city and a.unit_number=i.ambulance_unit where i.city=? and i.status not in ('COMPLETED','CANCELLED') and a.gps_source='DEMO' order by i.id for update of i,a",city);
+  List<String> ids=new ArrayList<>();
+  for(var row:cases){
+   UUID id=(UUID)row.get("id");String hospital=row.get("hospital_code").toString();
+   db.queryForMap("select id from hospital where city=? and code=? for update",city,hospital);
+   release(id,city,hospital);
+   if(db.update("update hospital_reservation set status='DISCHARGED',updated_at=now(),reason='DEMO reset: simulated occupancy released' where incident_id=? and status='OCCUPIED'",id)==1)moveCapacity(id,city,hospital,"discharge");
+   db.update("update incident set status='CANCELLED',updated_at=now() where id=?",id);
+   db.update("update ambulance set status='AVAILABLE',updated_at=now() where city=? and unit_number=? and gps_source='DEMO'",city,row.get("ambulance_unit"));
+   record(id,row.get("status").toString(),"CANCELLED","Dispatcher cleared current DEMO incidents for a fresh demonstration; history retained");
+   ids.add(id.toString());
+  }
+  for(var report:reports)db.update("update incident_report set cancelled_at=now() where id=?",report.get("id"));
+  event("DEMO_RESET",city,null,"Dispatcher cleared demo cases; historical records retained");
+  int remaining=db.queryForObject("select count(*) from incident where city=? and status not in ('COMPLETED','CANCELLED')",Integer.class,city);
+  return Map.of("incidentIds",ids,"clearedIncidents",ids.size(),"clearedReports",reports.size(),"remainingIncidents",remaining);
  }
  @Transactional
  void discharge(UUID id){

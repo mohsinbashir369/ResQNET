@@ -9,6 +9,7 @@ import org.springframework.http.HttpStatus;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.util.*;
+record DemoControlRequest(@NotBlank String action,Integer multiplier){}
 record DecisionRequest(boolean accepted,@Size(max=500) String reason){}
 record TransitionRequest(@NotBlank String status,@Size(max=500) String reason){}
 record ScopedAccountRequest(@NotBlank @Size(max=80) String username,@NotBlank @Size(min=12,max=72) String password,@NotBlank String role,@NotBlank String city,String hospitalCode,Integer ambulanceUnit){}
@@ -16,6 +17,14 @@ record ScopedAccountRequest(@NotBlank @Size(max=80) String username,@NotBlank @S
 class CoordinationController {
  @org.springframework.beans.factory.annotation.Autowired private DemoSimulationService simulation;
  @GetMapping("/api/incidents/{id}/demo-route") Map<String,Object> demoRoute(@PathVariable UUID id){view(id);return simulation.routeSnapshot(id);}
+ @GetMapping("/api/incidents/{id}/demo-control") Map<String,Object> demoSettings(@PathVariable UUID id){view(id);return simulation.settings(id);}
+ @PostMapping("/api/incidents/{id}/demo-control") Map<String,Object> demoControl(@PathVariable UUID id,@Valid @RequestBody DemoControlRequest request){access.dispatch();return simulation.control(id,request.action(),request.multiplier());}
+ @PostMapping("/api/zones/{city}/demo/clear") Map<String,Object> clearDemo(@PathVariable String city){
+  access.dispatch();if(!simulation.enabled(city))throw new ResponseStatusException(HttpStatus.CONFLICT,"Start demo GPS before clearing demo cases");
+  var result=workflow.clearDemo(city);
+  @SuppressWarnings("unchecked") var ids=(List<String>)result.get("incidentIds");
+  simulation.clearMovement(city,ids);return result;
+ }
  private final JdbcTemplate db;private final WorkflowService workflow;private final ResourceAccess access;private final PasswordEncoder passwords;private final RoadRoutingService routing;
  CoordinationController(JdbcTemplate db,WorkflowService workflow,ResourceAccess access,PasswordEncoder passwords,RoadRoutingService routing){this.db=db;this.workflow=workflow;this.access=access;this.passwords=passwords;this.routing=routing;}
  @GetMapping("/api/reports/{id}/recommendations") Map<String,Object> recommendations(@PathVariable UUID id){
@@ -36,7 +45,10 @@ class CoordinationController {
   var cases=db.queryForList("select i.*,a.gps_source,r.status as reservation_status,r.reason as reservation_reason from incident i join ambulance a on a.city=i.city and a.unit_number=i.ambulance_unit left join hospital_reservation r on r.incident_id=i.id and r.status in ('PENDING','ACCEPTED','OCCUPIED','DISCHARGED') where i.city=? order by i.created_at desc limit 100",city);
   cases=cases.stream().filter(i->access.canView(city,((Number)i.get("ambulance_unit")).intValue(),i.get("hospital_code").toString())).toList();
   var hospitals=db.queryForList("select code,total_beds,icu_beds,icu_capacity,reserved_icu,occupied_icu,general_available,general_reserved,general_occupied,general_capacity,accepting,data_source from hospital where city=?",city);
-  var metric=db.queryForMap("select count(*) as samples,percentile_cont(0.5) within group(order by response_seconds) as median_response_seconds from incident where city=? and response_seconds is not null",city);
+  boolean demo=simulation.enabled(city);
+  var metric=db.queryForMap("select count(*) as samples,percentile_cont(0.5) within group(order by response_seconds) as median_response_seconds from incident where city=? and status<>'CANCELLED' and response_seconds is not null and response_seconds>=0 and (?=false or created_at>=coalesce((select max(created_at) from event_outbox where city=? and event_type='DEMO_RESET'),'-infinity'::timestamptz))",city,demo,city);
+  metric.put("scope",demo?"Current demo run":"Recorded response history");
+  metric.put("mode",demo?"DEMO":"LIVE");
   return Map.of("incidents",cases,"capacity",hospitals,"metrics",metric);
  }
  @GetMapping("/api/incidents/{id}/history") List<Map<String,Object>> history(@PathVariable UUID id){view(id);return db.queryForList("select from_status,to_status,actor,reason,created_at from incident_history where incident_id=? order by created_at,id",id);}

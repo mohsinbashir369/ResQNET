@@ -1,5 +1,15 @@
 # Actual validation results
 
+### Response-median correction
+
+Read-only inspection identified 10 cancelled Bengaluru cases with recorded response durations between 107,594 and 347,088 seconds. Those old cases were included in the dashboard median after a demo reset. The corrected read-only query excludes cancelled cases and scopes demo results to incidents created since the last reset. At inspection it returned one eligible arrival with a median of 42.939194 seconds. Historical measurements were not edited. Frontend lint/build and backend Maven packaging with tests skipped passed; no new test suite was run for this correction.
+
+### Clear-current-incidents addition
+
+The dispatcher demo-reset addition was packaged successfully with Maven tests skipped, and frontend ESLint and Vite build passed. No reset was invoked against existing user cases and no new runtime test suite was run for this addition. The earlier 58-check result below describes the preceding routing change, not the reset endpoint. A database dump was saved before deployment of additive migration V10.
+
+Latest verification: see **Latest route and receiving-policy verification** below (December 15, 2026): 58 checks passed. Earlier runs, including the former manual hospital-acceptance policy, are retained as historical evidence.
+
 Generated 2026-12-13T14:47:55.067Z from saved test results. No timing or pass count is estimated.
 
 ## Tests executed
@@ -77,3 +87,23 @@ Playwright uses installed Google Chrome. The setup helper's PowerShell syntax wa
 ## Limits of verification
 
 No physical ambulance GPS hardware, real hospital system, emergency telephone provider, production failover or prolonged load test was available. Service failure/recovery notification transitions have unit coverage; destructive dependency-outage testing was not performed on the shared running infrastructure. Most integration routing uses a labelled deterministic fixture. The automatic journey test separately traverses cached actual public OSRM responses captured for both legs; neither proves physical road accessibility or current closures. Public OSRM/facility availability remains an external dependency. The latest facility-provider probe returned HTTP 503; no replacement hospital coordinates or bed availability were fabricated. Facility parsing and interactive clustering use explicitly labelled fixtures in tests. The prototype is not validated for clinical deployment.
+## Demo movement controls — December 15, 2026
+
+`node tests/demo-controls.integration.mjs` passed **7 runtime checks** against the isolated test database, backend on port 8082 and Chrome against Vite on port 5174. Actual results are in `artifacts/demo-controls-results.json`.
+
+Verified LIVE protection; unauthorized and scoped-role rejection; invalid speeds; all requested speed settings stored and shared by the backend; browser acceptance causing movement; browser speed and scene fast-forward; stationary scene arrival; mandatory hospital acceptance before pickup; hospital fast-forward, completion, active route removal, retained lifecycle history and occupied reservation. These controls checks use deterministic routing fixture geometry and do not establish real traffic accuracy. Initial harness runs needed corrections for existing 204/403 responses and the capacity constraint; the final complete run passed.
+
+Maven packaging with tests skipped, frontend ESLint and Vite build passed. A database dump was saved before replacing the local API container. No schema changes or production record deletion were performed. The full existing regression suite was not rerun for this change.
+
+## Latest route and receiving-policy verification — December 15, 2026
+
+This update supersedes the earlier manual hospital-acceptance requirement for transport. Successful allocation automatically confirms its eligible managed-capacity reservation; legacy pending reservations are checked at pickup. DEMO assignment starts movement automatically. LIVE GPS and crew authorization remain unchanged.
+
+Actual final results: **58 checks passed**:
+
+- 28 backend API regressions (`artifacts/integration-results.json`).
+- 10 focused browser/API checks (`artifacts/route-flow-results.json`): independent assignments; default selected-route view and all-routes toggle; automatic road movement; speed controls; scene stop; legacy pending-reservation conversion; resource-readiness rejection; pickup without hospital approval; incoming-patient visibility; completion and persisted history. A deliberately delayed second routing request did not stop the first vehicle.
+- 8 journey checks (`artifacts/map-workflow-results.json`) using cached real public OSRM geometry with 65 approach vertices: scene and hospital arrival, pickup wait, matching scoped STOMP telemetry, decreasing remainder, terminal cleanup and persisted history. This validates recorded road geometry, not current traffic or live hospital feeds.
+- 12 geometry and route-state unit checks.
+
+Maven packaging with tests skipped, ESLint, and Vite production build passed. An initial browser assertion was corrected to wait for the speed POST response before reading the setting; the final run passed. A production database dump was saved before replacing the local API image. No database migration, historical-record deletion, report/paper modification or GitHub push was performed.

@@ -18,7 +18,7 @@ try{
  await fetch('http://127.0.0.1:18090/mode?value=real')
  await api('/api/zones/Bengaluru/demo/start','POST',null,dispatcher)
  const ctx=await browser.newContext({viewport:{width:1440,height:1000}});await ctx.addInitScript(t=>localStorage.setItem('resqnet-token',t),dispatcher)
- const page=await ctx.newPage();page.on('pageerror',e=>errors.push(e.message));await page.goto('http://127.0.0.1:5174');await page.getByText('Live response map',{exact:true}).waitFor()
+ const page=await ctx.newPage();page.on('pageerror',e=>errors.push(e.message));await page.goto('http://127.0.0.1:5174',{waitUntil:'domcontentloaded'});await page.getByText('Live response map',{exact:true}).waitFor()
  const report=await api('/api/zones/Bengaluru/reports','POST',{type:'Road workflow test',triage:'Standard',latitude:12.9757,longitude:77.5984},dispatcher)
  sql("UPDATE ambulance SET status='AVAILABLE',location_updated_at=now() WHERE city='Bengaluru' AND unit_number=101")
  const incident=await api(`/api/reports/${report.id}/allocate`,'POST',null,dispatcher)
@@ -27,7 +27,7 @@ try{
  const medicSocket=await personal(medic),hospitalSocket=await personal(hospital)
  const transition=(status,token=medic)=>api(`/api/incidents/${incident.id}/transition`,'POST',{status},token)
  await api(`/api/incidents/${incident.id}/hospital-decision`,'POST',{accepted:true},hospital)
- await transition('ACCEPTED')
+ // DEMO allocation automatically confirms simulated acceptance and departure.
  const samples=[],snapshots=[]
  async function waitStatus(target){const until=Date.now()+180000;while(Date.now()<until){const data=await api('/api/zones/Bengaluru/bootstrap','GET',null,dispatcher),i=data.incidents.find(i=>i.id===incident.id),a=data.ambulances.find(a=>a.id===101);samples.push({status:i.status,latitude:a.latitude,longitude:a.longitude});if(['EN_ROUTE','TRANSPORTING'].includes(i.status)){const snapshot=await api(`/api/incidents/${incident.id}/demo-route`,'GET',null,medic);if(snapshot.coordinates)snapshots.push(snapshot)}if(i.status===target)return a;await pause(600)}throw Error('Timeout waiting for '+target)}
  const scene=await waitStatus('ARRIVED_AT_SCENE');assert.ok(samples.some(s=>s.status==='EN_ROUTE'));assert.ok(snapshots.some(s=>s.coordinates.length>3));pass('Automatic departure and scene arrival using actual public OSRM road geometry',{routeVertices:Math.max(...snapshots.map(s=>s.coordinates.length))})
@@ -35,7 +35,7 @@ try{
  await transition('TRANSPORTING');await waitStatus('ARRIVED_AT_HOSPITAL');pass('Confirmed pickup triggers automatic road movement and hospital arrival')
  assert.ok(medicSocket.locations.length>1);assert.ok(hospitalSocket.locations.length>1);medicSocket.close();hospitalSocket.close();pass('Assigned crew and receiving hospital receive the same authenticated STOMP telemetry')
  assert.equal(sql(`select status from hospital_reservation where incident_id='${incident.id}'`),'OCCUPIED');await transition('HANDOVER_COMPLETED',hospital);await transition('COMPLETED');
- await page.waitForFunction(()=>document.querySelectorAll('.incident-marker-svg').length===0,null,{timeout:15000});assert.equal(await page.locator('.leaflet-overlay-pane path').count(),0);pass('Completed incident marker and route disappear in running browser')
+ await page.waitForFunction(()=>document.querySelectorAll('.incident-marker-svg').length===0,null,{timeout:15000});assert.equal(await page.locator('.resq-route').count(),0);pass('Completed incident marker and route disappear in running browser')
  assert.equal(sql(`select status from incident where id='${incident.id}'`),'COMPLETED');assert.ok(Number(sql(`select count(*) from incident_history where incident_id='${incident.id}'`))>=9);pass('Completed incident and full transition history remain persisted')
  assert.ok(samples.length>5);for(const phase of ['SCENE','HOSPITAL:H-01']){const leg=snapshots.filter(s=>s.phase===phase);assert.ok(leg.length>1);assert.ok(leg.at(-1).distanceMeters<leg[0].distanceMeters);assert.ok(leg.every(s=>s.durationSeconds>=0&&s.distanceMeters>=0))}assert.deepEqual(errors,[]);pass('Position samples, decreasing route remainder and zero browser runtime errors',{samples:samples.length});
  await page.screenshot({path:'artifacts/map-workflow-completed.png',fullPage:true})

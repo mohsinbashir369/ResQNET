@@ -1,5 +1,23 @@
 # API reference
 
+### Response metrics
+
+The coordination response metric excludes CANCELLED incidents and invalid negative durations. With demo GPS enabled, its measurement window starts at the city's most recent DEMO_RESET event and includes incidents reported after that reset. Without demo GPS, it reports non-cancelled recorded history. The response contains `samples`, nullable `median_response_seconds` and `scope`. No arrivals means an unavailable median, never an invented zero. The underlying intake-to-scene timings remain unchanged.
+
+### Clear a demonstration
+
+`POST /api/zones/{city}/demo/clear` requires Dispatcher/System Administrator, local demo mode and enabled demo GPS. It marks current DEMO incidents CANCELLED with an audit reason, releases their reserved or simulated occupied capacity, returns their units to AVAILABLE at their current positions, and marks pending reports with `cancelled_at`. It never deletes history or cancels LIVE assignments. Returns incidentIds, clearedIncidents, clearedReports and remainingIncidents. The additive V10 migration retains cancelled report records and prevents their later allocation.
+
+## Allocation and routing policy update (December 15, 2026)
+
+Successful allocation reserves eligible managed bed capacity and immediately creates an ACCEPTED hospital reservation. A separate receiving-hospital approval is no longer a prerequisite for transport. Pickup rechecks receiving readiness, required specialist and reserved bed capacity; legacy PENDING reservations are confirmed when still eligible. Hospital confirmation requests are idempotent for an already accepted reservation. Hospital rejection, reassignment, handover, discharge and role guards remain available.
+
+In local DEMO mode, allocated DEMO vehicles automatically progress ASSIGNED -> ACCEPTED -> EN_ROUTE, then stop at the incident for pickup confirmation. LIVE vehicles retain authenticated GPS and authorized crew confirmations. Road loading runs outside the scheduler; failed requests retry while other vehicles continue moving.
+
+`GET /api/incidents/{id}/demo-route` exposes the current simulator geometry, remaining coordinates, distance, ETA and phase. The frontend uses this same geometry for the moving DEMO leg. A loading/error response indicates that the vehicle is waiting for a usable road route.
+
+`GET /api/incidents/{id}/demo-control` reads demo availability and the per-incident speed multiplier. `POST` accepts SPEED (multiplier 1, 2, 5, 10 or 20), REACH, PICKUP or COMPLETE. Mutations require an operations role, enabled local demo mode and an active DEMO vehicle; LIVE vehicles reject them. PICKUP and COMPLETE are explicit simulated human confirmations, not arbitrary lifecycle skips.
+
 Unless explicitly public, send `Authorization: Bearer <accessToken>`. REST errors return meaningful HTTP status and an error message. No patient notes or credentials are copied into broker coordination events.
 
 ## Authentication and scopes

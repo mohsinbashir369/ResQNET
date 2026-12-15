@@ -27,6 +27,33 @@ class DemoSimulationService {
   private static final Logger log = LoggerFactory.getLogger(DemoSimulationService.class);
   @Value("${resqnet.demo.speed-meters-per-second:35}") private double speed = 35;
   @Value("${resqnet.demo.tick-ms:1000}") private long tickMillis = 1000;
+  @Value("${resqnet.auth.local-demo:false}") private boolean localDemo;
+  private final java.util.Set<String> fastForward = ConcurrentHashMap.newKeySet();
+  Map<String,Object> settings(UUID id) {
+    String value=redis.opsForValue().get("resqnet:demo-speed:"+id);
+    return Map.of("enabled",localDemo,"multiplier",value==null?1:Integer.parseInt(value));
+  }
+  private double effectiveSpeed(UUID id) {
+    String value=redis.opsForValue().get("resqnet:demo-speed:"+id);
+    return Math.max(1,Math.min(250,speed))*(value==null?1:Integer.parseInt(value));
+  }
+  synchronized Map<String,Object> control(UUID id,String action,Integer multiplier) {
+    if(!localDemo)throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Demo controls are disabled");
+    var rows=db.queryForList("select i.city,i.status,a.gps_source from incident i join ambulance a on a.city=i.city and a.unit_number=i.ambulance_unit where i.id=?",id);
+    if(rows.isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Incident not found");
+    var row=rows.get(0);String state=row.get("status").toString();
+    if(!"DEMO".equals(row.get("gps_source"))||!enabled(row.get("city").toString()))throw new ResponseStatusException(HttpStatus.CONFLICT,"Start demo GPS first; LIVE trackers cannot use demo controls");
+    if(java.util.Set.of("COMPLETED","CANCELLED","REJECTED","REASSIGNMENT_REQUIRED").contains(state))throw new ResponseStatusException(HttpStatus.CONFLICT,"Incident is not an active demo assignment");
+    if(action.equals("SPEED")) {
+      if(multiplier==null||!java.util.Set.of(1,2,5,10,20).contains(multiplier))throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Supported speed: 1, 2, 5, 10, 20");
+      redis.opsForValue().set("resqnet:demo-speed:"+id,multiplier.toString(),12,TimeUnit.HOURS);
+    } else if(action.equals("REACH")) {
+      if(!java.util.Set.of("EN_ROUTE","TRANSPORTING").contains(state))throw new ResponseStatusException(HttpStatus.CONFLICT,"Start the response or confirm pickup before advancing the route");
+      workflow.record(id,state,state,"Operator requested DEMO road journey fast-forward to destination");
+      fastForward.add(id+":"+state);
+    } else workflow.confirmDemo(id,action);
+    return Map.of("accepted",true,"action",action);
+  }
   private final WorkflowService workflow;
   private final JdbcTemplate db;
   private final StringRedisTemplate redis;
@@ -34,12 +61,39 @@ class DemoSimulationService {
   private final SimpMessagingTemplate sockets;
   private final KafkaTemplate<String, Object> kafka;
   private final ConcurrentHashMap<String, Movement> movements = new ConcurrentHashMap<>();
+  private final java.util.concurrent.ExecutorService dispatchWorkers = java.util.concurrent.Executors.newFixedThreadPool(4, task -> {
+    Thread thread=new Thread(task,"demo-dispatch-road-loader");thread.setDaemon(true);return thread;
+  });
+  private final ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<RoadRouteDto>> dispatchRoutes=new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String,Long> dispatchRetryAt=new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String,String> routeErrors=new ConcurrentHashMap<>();
+  private Movement loadMovement(String key,String city,String phase,double fromLat,double fromLon,double toLat,double toLon){
+    Movement current=movements.get(key);
+    if(current!=null&&current.phase.equals(phase))return current;
+    String request=key+"/"+phase;
+    if(System.currentTimeMillis()<dispatchRetryAt.getOrDefault(request,0L))return null;
+    var future=dispatchRoutes.get(request);
+    if(future==null){
+      if(dispatchRoutes.size()>=32)return null;
+      dispatchRoutes.computeIfAbsent(request,k->java.util.concurrent.CompletableFuture.supplyAsync(()->routing.route(fromLat,fromLon,toLat,toLon),dispatchWorkers));
+      return null;
+    }
+    if(!future.isDone())return null;
+    dispatchRoutes.remove(request,future);
+    try{
+      RoadRouteDto route=future.join();
+      Movement movement=new Movement(city,phase,route.coordinates(),route.distanceMeters());
+      movements.put(key,movement);routeErrors.remove(key);dispatchRetryAt.remove(request);return movement;
+    }catch(Exception error){
+      dispatchRetryAt.put(request,System.currentTimeMillis()+10000);routeErrors.put(key,"Road provider unavailable; retrying. Ambulance remains stationary.");return null;
+    }
+  }
   private final java.util.concurrent.ExecutorService patrolWorkers = java.util.concurrent.Executors.newFixedThreadPool(2, task -> {
     Thread thread = new Thread(task, "demo-patrol-road-loader"); thread.setDaemon(true); return thread;
   });
   private final ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<RoadRouteDto>> patrolRoutes = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Long> patrolRetryAt = new ConcurrentHashMap<>();
-  @jakarta.annotation.PreDestroy void closePatrolWorkers() { patrolWorkers.shutdownNow(); }
+  @jakarta.annotation.PreDestroy void closePatrolWorkers() { patrolWorkers.shutdownNow(); dispatchWorkers.shutdownNow(); }
   @Value("${resqnet.demo.auto-start:false}")
   private boolean autoStart;
 
@@ -70,14 +124,27 @@ class DemoSimulationService {
     log.info("Demo GPS stopped for zone {}", city);
   }
 
+  void clearMovement(String city,List<String> ids){
+    movements.entrySet().removeIf(entry->city.equals(entry.getValue().city));
+    dispatchRoutes.entrySet().removeIf(entry->{if(ids.stream().anyMatch(id->entry.getKey().startsWith(id+"/"))){entry.getValue().cancel(true);return true;}return false;});
+    fastForward.removeIf(key->ids.stream().anyMatch(id->key.startsWith(id+":")));
+    ids.forEach(id->{routeErrors.remove(id);redis.delete("resqnet:demo-speed:"+id);});
+  }
   boolean enabled(String city) { return Boolean.TRUE.equals(redis.hasKey(key(city))); }
   Map<String,Object> routeSnapshot(UUID incident){
     Movement m=movements.get(incident.toString());
-    if(m==null)return Map.of();
+    if(m==null)return Map.of("loading",true,"error",routeErrors.getOrDefault(incident.toString(),""));
     double remaining=Math.max(0,m.distanceMeters-m.progressMeters);
-    return Map.of("coordinates",m.points,"distanceMeters",remaining,"durationSeconds",remaining/Math.max(1,Math.min(250,speed)),"phase",m.phase);
+    return Map.of("coordinates",m.points,"distanceMeters",remaining,"durationSeconds",remaining/effectiveSpeed(incident),"phase",m.phase,"remainingCoordinates",remainingGeometry(m));
   }
 
+  private List<List<Double>> remainingGeometry(Movement m){
+    double total=0;for(int i=1;i<m.points.size();i++)total+=distance(m.points.get(i-1),m.points.get(i));
+    double target=total*(m.distanceMeters<=0?1:Math.min(1,m.progressMeters/m.distanceMeters));
+    int index=1;while(index<m.points.size()-1&&target>distance(m.points.get(index-1),m.points.get(index))){target-=distance(m.points.get(index-1),m.points.get(index));index++;}
+    Point point=interpolate(m.points,m.distanceMeters<=0?1:m.progressMeters/m.distanceMeters);
+    List<List<Double>> result=new ArrayList<>();result.add(List.of(point.lat,point.lon));result.addAll(m.points.subList(index,m.points.size()));return result;
+  }
   private static String key(String city) { return "resqnet:demo-gps:" + city; }
   private static void requireCity(String city) {
     if (!ZoneSeeder.CENTERS.containsKey(city)) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown zone");
@@ -85,7 +152,10 @@ class DemoSimulationService {
 
   @Scheduled(fixedDelayString = "${resqnet.demo.tick-ms:1000}")
   void tick() {
-    db.update("update ambulance a set location_updated_at=now() where gps_source='DEMO' and status='DISPATCHED' and exists(select 1 from incident i where i.city=a.city and i.ambulance_unit=a.unit_number and i.status in ('ASSIGNED','ACCEPTED','ARRIVED_AT_SCENE','ARRIVED_AT_HOSPITAL','HANDOVER_COMPLETED'))");
+    db.update("update ambulance a set location_updated_at=now() where gps_source='DEMO' and status='DISPATCHED' and exists(select 1 from incident i where i.city=a.city and i.ambulance_unit=a.unit_number and i.status in ('ASSIGNED','ACCEPTED','EN_ROUTE','TRANSPORTING','ARRIVED_AT_SCENE','ARRIVED_AT_HOSPITAL','HANDOVER_COMPLETED'))");
+    if(localDemo)db.query("select i.id,i.city from incident i join ambulance a on a.city=i.city and a.unit_number=i.ambulance_unit where i.status in ('ASSIGNED','DISPATCHED') and a.gps_source='DEMO'",(r,n)->Map.entry(r.getObject(1,UUID.class),r.getString(2))).forEach(entry->{
+      if(enabled(entry.getValue()))try{workflow.demoTransition(entry.getKey(),"ACCEPTED");}catch(Exception e){log.debug("Automatic demo acceptance deferred: {}",e.getMessage());}
+    });
     db.query("select i.id,i.city from incident i join ambulance a on a.city=i.city and a.unit_number=i.ambulance_unit where i.status='ACCEPTED' and a.gps_source='DEMO'",(r,n)->Map.entry(r.getObject(1,UUID.class),r.getString(2))).forEach(entry->{
       if(enabled(entry.getValue()))try{workflow.demoTransition(entry.getKey(),"EN_ROUTE");}catch(Exception e){log.debug("Demo departure deferred: {}",e.getMessage());}
     });
@@ -105,6 +175,7 @@ class DemoSimulationService {
     }
     var activeIds=active.stream().map(d->d.id.toString()).collect(java.util.stream.Collectors.toSet());
     movements.keySet().removeIf(id->!id.contains(":")&&!activeIds.contains(id));
+    dispatchRoutes.entrySet().removeIf(entry->{String id=entry.getKey().split("/")[0];if(!id.startsWith("return:")&&!activeIds.contains(id)){entry.getValue().cancel(true);return true;}return false;});
     moveReturningUnits();
     refreshIdleDemoGps();
   }
@@ -112,17 +183,12 @@ class DemoSimulationService {
   private void move(Dispatch d) {
     String phase = d.status.equals("EN_ROUTE") ? "SCENE" : "HOSPITAL:"+d.hospital;
     String cacheKey = d.id.toString();
-    Movement movement = movements.get(cacheKey);
-    if (movement == null || !movement.phase.equals(phase)) {
-      double toLat = phase.equals("SCENE") ? d.incidentLat : d.hospitalLat;
-      double toLon = phase.equals("SCENE") ? d.incidentLon : d.hospitalLon;
-      RoadRouteDto route = routing.route(d.ambulanceLat, d.ambulanceLon, toLat, toLon);
-      movement = new Movement(d.city, phase, route.coordinates(), route.distanceMeters());
-      movements.put(cacheKey, movement);
-    }
+    Movement movement=loadMovement(cacheKey,d.city,phase,d.ambulanceLat,d.ambulanceLon,phase.equals("SCENE")?d.incidentLat:d.hospitalLat,phase.equals("SCENE")?d.incidentLon:d.hospitalLon);
+    if(movement==null)return;
 
     movement.progressMeters = Math.min(movement.distanceMeters,
-      movement.progressMeters + Math.max(1,Math.min(250,speed)) * movement.elapsed(tickMillis));
+      movement.progressMeters + effectiveSpeed(d.id) * movement.elapsed(tickMillis));
+    if(fastForward.remove(d.id+":"+d.status))movement.progressMeters=movement.distanceMeters;
     Point point = interpolate(movement.points, movement.distanceMeters <= 0 ? 1 : movement.progressMeters / movement.distanceMeters);
     int heading = heading(d.ambulanceLat, d.ambulanceLon, point.lat, point.lon);
     int changed = db.update("update ambulance set latitude=?,longitude=?,heading=?,gps_source='DEMO',location_updated_at=now(),updated_at=now() " +
@@ -136,7 +202,7 @@ class DemoSimulationService {
       Map.entry("longitude", point.lon), Map.entry("heading", heading),
       Map.entry("status", "DISPATCHED"),
       Map.entry("remainingDistanceMeters",Math.max(0,movement.distanceMeters-movement.progressMeters)),
-      Map.entry("remainingEtaSeconds",Math.max(0,movement.distanceMeters-movement.progressMeters)/Math.max(1,Math.min(250,speed))),
+      Map.entry("remainingEtaSeconds",Math.max(0,movement.distanceMeters-movement.progressMeters)/effectiveSpeed(d.id)),
       Map.entry("phase", phase), Map.entry("gpsSource", "DEMO"), Map.entry("updatedAt", Instant.now().toString()));
     sockets.convertAndSend("/topic/zones/" + d.city + "/ambulances", event);
     db.queryForList("select distinct u.id from app_user u join user_resource s on s.user_id=u.id where u.enabled and s.city=? and (s.ambulance_unit=? or s.hospital_code=?)",Long.class,d.city,d.unit,d.hospital)
@@ -155,8 +221,8 @@ class DemoSimulationService {
       if (!enabled(unit.city)) continue;
       try {
         String cacheKey="return:"+unit.city+":"+unit.unit;
-        Movement movement=movements.get(cacheKey);
-        if(movement==null){RoadRouteDto route=routing.route(unit.latitude,unit.longitude,unit.homeLat,unit.homeLon);movement=new Movement(unit.city,"RETURNING",route.coordinates(),route.distanceMeters());movements.put(cacheKey,movement);}
+        Movement movement=loadMovement(cacheKey,unit.city,"RETURNING",unit.latitude,unit.longitude,unit.homeLat,unit.homeLon);
+        if(movement==null)continue;
         movement.progressMeters=Math.min(movement.distanceMeters,movement.progressMeters+Math.max(1,Math.min(250,speed))*movement.elapsed(tickMillis));
         Point point=interpolate(movement.points,movement.distanceMeters<=0?1:movement.progressMeters/movement.distanceMeters);
         int heading=heading(unit.latitude,unit.longitude,point.lat,point.lon);boolean arrived=movement.progressMeters>=movement.distanceMeters;

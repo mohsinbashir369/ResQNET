@@ -19,7 +19,7 @@ class IncidentReportController {
   IncidentReportController(JdbcTemplate db, ResqnetService dispatch,ResourceAccess access,WorkflowService workflow) { this.db=db; this.dispatch=dispatch;this.access=access;this.workflow=workflow; }
   @GetMapping("/api/zones/{city}/reports")
   List<IncidentReportDto> reports(@PathVariable String city) {
-    access.dispatch();return db.query("select * from incident_report where city=? and incident_id is null order by created_at desc", this::row, city);
+    access.dispatch();return db.query("select * from incident_report where city=? and incident_id is null and cancelled_at is null order by created_at desc", this::row, city);
   }
   @Transactional
   @PostMapping("/api/zones/{city}/reports")
@@ -38,6 +38,7 @@ class IncidentReportController {
   IncidentDto allocate(@PathVariable UUID id) {
     access.dispatch();List<IncidentReportDto> rows=db.query("select * from incident_report where id=? for update",this::row,id);
     if(rows.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Incident report not found");
+    if(db.queryForObject("select cancelled_at is not null from incident_report where id=?",Boolean.class,id))throw new ResponseStatusException(HttpStatus.CONFLICT,"This report was cleared for a demonstration reset");
     var report=rows.get(0);
     if(report.incidentId()!=null) throw new ResponseStatusException(HttpStatus.CONFLICT,"This report already has an ambulance assigned. Refresh the incident list.");
     IncidentDto result=dispatch.create(report.city(),new CreateIncidentRequest(report.type(),report.triage(),report.latitude(),report.longitude(),report.notes(),report.requiresIcu(),report.specialty(),report.advancedSupport()));

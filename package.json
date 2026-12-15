@@ -8,10 +8,11 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "eslint src",
-    "test:unit": "node --test tests/geo.test.mjs",
+    "test:unit": "node --test tests/geo.test.mjs tests/route-presentation.test.mjs",
     "test:api": "node tests/backend.integration.mjs",
     "test:realtime": "node tests/realtime.integration.mjs",
-    "test:browser": "node tests/browser.integration.mjs"
+    "test:browser": "node tests/browser.integration.mjs",
+    "test:routes": "node tests/route-visibility.integration.mjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.0",
